@@ -1,326 +1,203 @@
-# Enhancing Next Activity Prediction in Process Mining with Retrieval-Augmented Generation
+# Predição de Próxima Atividade em Processos de Negócio com Comitês de Modelos de Linguagem
 
-[![Sapienza](https://img.shields.io/badge/Sapienza_University_of_Rome-blue?style=flatlabelColor=781A2D&color=781A2D&logoColor=white)](https://www.diag.uniroma1.it/gruppi-di-ricerca/25462)
-[![DOI](https://img.shields.io/badge/DOI-/zenodo.21807802-blue.svg)](https://doi.org/10.5281/zenodo.21807802)
-[![Version](https://img.shields.io/badge/release-v1.0.1-blue)](https://github.com/angelo-casciani/rag_next_activity/releases)
-[![GitHub license](https://img.shields.io/github/license/angelo-casciani/rag_next_activity)](https://github.com/angelo-casciani/rag_next_activity/blob/main/LICENSE)
+> Projeto de Iniciação Científica — Escola de Artes, Ciências e Humanidades (EACH), Universidade de São Paulo.
+>
+> **Aluno:** Gabriel Fernandes Marchesano · **Orientadora:** Profa. Karina Valdivia Delgado
 
-This repository contains the code and data to reproduce the experiments from the paper [Enhancing Next Activity Prediction in Process Mining with Retrieval-Augmented Generation](https://www.sciencedirect.com/science/article/pii/S0306437925001280).
+Este repositório estende o arcabouço RAG-LLM de Casciani et al. (2025), *Enhancing Next Activity Prediction in Process Mining with Retrieval-Augmented Generation* ([artigo](https://www.sciencedirect.com/science/article/pii/S0306437925001280) · [código original](https://github.com/angelo-casciani/rag_next_activity)), com uma camada de **aprendizado por comitês baseado em *bagging*** para a predição de próxima atividade.
 
-## About
+---
 
-Next activity prediction is one of the main tasks of Predictive Process Monitoring (PPM), enabling organizations to forecast the execution of business processes and respond accordingly. Deep learning models are strong for predictions, but with the price of intensive training and feature engineering, rendering them less generalizable across domains. Large Language Models (LLMs) have been recently suggested as an alternative, but their capabilities in process mining tasks are still to be extensively investigated.
-This work introduces a framework leveraging LLMs and Retrieval-Augmented Generation to enhance their capabilities for predicting next activities. By leveraging sequential information and data attributes from past execution traces, our framework enables LLMs to make more accurate predictions without requiring additional training. We conduct a comprehensive analysis on a range of real-world event logs and compare our method with other state-of-the-art approaches. Findings show that our framework achieves competitive performance while being more adaptable across domains.
-Despite these advantages, we also report the limitations of the framework, mainly referred to interleaving activity sensitivity and concept drifts. Our findings highlight the potential of retrieval-augmented LLMs in PPM while identifying the need for future research into handling evolving process behaviors and the development of standard benchmarks.
+## Sobre
 
-## Architecture
+O Monitoramento Preditivo de Processos (*Predictive Process Monitoring*) busca prever o comportamento futuro de uma instância de processo ainda em andamento. Uma de suas tarefas é a **predição de próxima atividade**: dado o prefixo de uma *trace* (sequência de eventos com seus atributos), prever qual atividade vem a seguir.
+
+Casciani et al. (2025) propõem um arcabouço baseado em *Retrieval-Augmented Generation* (RAG): os prefixos do histórico são vetorizados e armazenados num banco vetorial (Qdrant) e, no momento da inferência, os prefixos mais similares ao de entrada são recuperados e fornecidos como contexto a um LLM, que prevê a próxima atividade sem treinamento adicional. Os próprios autores apontam como limitação a **variabilidade das predições entre diferentes LLMs** e sugerem métodos *ensemble* como direção futura.
+
+**Objetivo deste projeto:** usar aprendizado por comitês para mitigar essa variabilidade, caracterizando a eficácia da abordagem em *logs* de eventos reais e sintéticos com características operacionais distintas.
+
+## Método: *bagging* sobre o contexto recuperado
+
+No arcabouço original, um único LLM recebe os *k* prefixos mais similares. Aqui, o *bagging* não é aplicado no treinamento (não há treino), e sim na **composição do contexto** fornecido aos modelos durante a etapa *online*:
+
+1. **Recuperação de contexto:** o prefixo de entrada é vetorizado e são recuperados os *k* prefixos mais similares da base histórica (o *pool*).
+2. **Amostragem:** para cada LLM, sorteia-se um subconjunto (*bag*) de *n* < *k* prefixos desse *pool*.
+3. **Predição em paralelo:** cada *bag* é encapsulada no prompt estruturado do arcabouço e enviada a um LLM diferente, que atua como classificador base.
+4. **Votação majoritária:** a atividade prevista pelo maior número de modelos é a resposta final.
+
+A ideia é que o consenso não fique refém de um único exemplo recuperado nem de uma particularidade de um modelo específico: a amostragem dilui o efeito de *traces* ruidosas ou ambíguas, e a votação reduz o impacto de respostas instáveis ou alucinações isoladas.
+
+```
+prefixo de entrada ──► Qdrant: pool com os k prefixos mais similares
+                                   │
+             ┌─────────────────────┼─────────────────────┐
+          bag 1 (n)             bag 2 (n)             bag m (n)
+             │                     │                     │
+           LLM 1                 LLM 2                 LLM m
+             └─────────────────────┼─────────────────────┘
+                                   ▼
+                          votação majoritária ──► próxima atividade
+```
+
+O sorteio é determinístico por prefixo (semente fixa combinada com o próprio prefixo), então execuções retomadas ou repetidas geram as mesmas *bags*.
 
 ![architecture](images/architecture_nap.png)
 
-The Figure shows the components of the framework and how they interact.
+*Arcabouço RAG-LLM original (Casciani et al., 2025). A camada de comitê entra entre a recuperação de contexto e o LLM preditor.*
 
-The framework can be decomposed into two main parts:
-- _Event Log Preprocessing_, which happens offline, takes the XES event log in input and is responsible for its parsing to extract the formatted prefix traces and their storing as embeddings in a vector index; and 
-- _Next Activity Prediction_, which happens online, receives as input the trace prefix over which performing the prediction of the next activity and it uses it to retrieve relevant past prefix traces from the vector store to leverage them for returning the prediction of the next activity.
+## Experimentos conduzidos
 
-## Structure of the repository
+Todas as estratégias são avaliadas sobre a **mesma base de conhecimento e o mesmo conjunto de teste**, para que as diferenças de desempenho possam ser atribuídas à estratégia e não aos dados.
+
+| Estratégia | Descrição | Papel |
+|---|---|---|
+| **Linha de base (RAG-LLM)** | Um único LLM com os top-*k* recuperados, como em Casciani et al. | Referência para medir o ganho do comitê |
+| **kNN** | Votação direta nos rótulos dos prefixos recuperados, sem LLM | Mede o quanto o retrieval sozinho já acerta |
+| **Comitê, contexto compartilhado** | Vários LLMs recebem o **mesmo** contexto; votação majoritária | Isola o efeito da votação entre modelos |
+| **Comitê, contexto particionado** | O *pool* é dividido em fatias fixas, uma por LLM | Diversidade de contexto sem aleatoriedade |
+| **Comitê com *bagging*** | Cada LLM recebe uma *bag* sorteada do *pool* | **Método proposto** |
+
+Variações estudadas no *bagging*:
+
+- **Tamanho do *pool* (*k*)** e **tamanho da *bag* (*n*)**, os dois parâmetros centrais do projeto;
+- amostragem **com reposição** (*bootstrap*) e **sem reposição** (*pasting*);
+- **sementes** diferentes, para medir a variância do próprio sorteio;
+- comitê **heterogêneo** (LLMs diferentes) e **homogêneo** (o mesmo LLM em todas as *bags*), para separar a diversidade que vem do modelo da que vem do contexto.
+
+### *Logs* de eventos
+
+| Tipo | *Log* | Domínio |
+|---|---|---|
+| Real | BPIC 2012 | Pedidos de empréstimo pessoal (instituição financeira holandesa) |
+| Real | BPIC 2013 (*incidents*, *closed problems*) | Gestão de incidentes e problemas de TI (Volvo IT Belgium) |
+| Real | BPIC 2017 (*Hospital Billing*) | Faturamento hospitalar |
+| Real | Sepsis Cases | Tratamento de ~1.000 pacientes com sepse |
+| Real | BPIC 2020 (*International Declarations*) | Declarações de viagens internacionais |
+| Sintético | SL2-2v-1r | 27 atividades; atributo numérico que determina um *gateway* |
+| Sintético | SL3-multivariant | Alta ramificação e grande número de variantes |
+| Sintético | Udon-ya | Restaurante simulado; laços, concorrência e desvios de conceito |
+
+### Métricas
+
+- **Acurácia, precisão, *recall* e F1 macro**, no geral e por faixa de tamanho de prefixo (*earlyness*);
+- **Acurácia de cada membro** do comitê, no mesmo conjunto de teste;
+- **Algum membro acertou**: teto do que a votação poderia alcançar;
+- **Unanimidade**: fração dos prefixos em que todos os membros concordaram;
+- **Resposta certa no contexto**: fração dos prefixos em que a próxima atividade verdadeira estava entre os documentos recuperados, no *pool* e na *bag* de cada membro.
+
+## Estrutura do repositório
 
 ```
 .
-├── src/                       # source code of proposed framework
-│   ├── cmd4tests.sh           # bash commands to replicate the whole evaluation
-│   ├── eval.py                # evaluation script
-│   ├── log_preprocessing.py   # log preprocessing script
-│   ├── main.py                # script for live interaction
-│   ├── oracle.py              # verification oracle
-│   ├── pipeline.py            # RAG pipeline implementation
-│   ├── prompts.json           # prompts for the RAG-based LLM's calls
-│   ├── prompts_no_rag.json    # prompts for the LLM's calls without RAG
-│   ├── utility.py             # utility functions
-│   ├── vector_store.py        # vector store management
-│   └── llm_sft/               # folder for fine-tuning
-│       ├── README.md
-│       └── preprocessing_dataset.py
-├── tests/                     # sources for evaluation
-│   ├── outputs/               # outputs of the live conversations
-│   ├── test_sets/             # test sets employed during the evaluation
-│   └── validation/            # evaluation results for each run
-├── logs.zip                   # zipped folder with the tested log (to unzip)
-├── requirements.txt           # Python dependencies
-├── .env                       # Environment variables (create/fill this)
-├── LICENSE                    # License file
-└── README.md                  # This file
+├── src/
+│   ├── eval.py                  # avaliação em lote
+│   ├── main.py                  # modo interativo
+│   ├── ensemble.py              # estratégias: baseline, kNN e comitês (compartilhado, particionado, bagging)
+│   ├── pipeline.py              # RAGPipeline: modelos locais (HF 4-bit) e via API (OpenAI, Groq, …)
+│   ├── vector_store.py          # Qdrant (servidor ou em disco)
+│   ├── log_preprocessing.py     # leitura do XES, prefixos, base de conhecimento e conjunto de teste
+│   ├── oracle.py                # verificação das respostas e métricas
+│   ├── prompts*.json            # prompts com e sem RAG
+│   ├── cmd4ensemble.sh          # comandos dos experimentos deste projeto
+│   └── cmd4tests.sh             # comandos do artigo original
+├── tests/
+│   ├── unit/                    # testes (pytest)
+│   ├── test_sets/               # conjuntos de teste
+│   ├── validation/              # relatórios de cada execução
+│   └── checkpoints/             # progresso por prefixo (criado em tempo de execução)
+├── logs.zip                     # logs de eventos (descompactar)
+└── requirements.txt
 ```
 
-## Getting Started
+## Instalação
 
-First, you need to clone the repository:
 ```bash
-git clone https://github.com/angelo-casciani/rag_next_activity
-cd rag_next_activity
-```
-
-Create a new [conda](https://docs.anaconda.com/free/miniconda/) environment:
-```bash
-conda create -n rag_next_activity python=3.10 --yes
-conda activate rag_next_activity
-```
-
-Run the following command to install the necessary packages along with their dependencies in the `requirements.txt` file using `pip`:
-```bash
+git clone https://github.com/gabrielmarchesano/ensemble_rag_next_activity
+cd ensemble_rag_next_activity
+conda create -n ensemble_nap python=3.10 --yes && conda activate ensemble_nap
 pip install -r requirements.txt
-```
-
-Set up a [HuggingFace token](https://huggingface.co/) and/or an [OpenAI API key](https://platform.openai.com/overview) in the `.env` file in the root directory, along with the URL and the GRPC port where the qDrant client is listening on the host:
-```env
-HF_TOKEN=<your token, should start with hf_>
-OPENAI_API_KEY=<your key, should start with sk->
-QDRANT_URL=<qDrant client url>
-QDRANT_GRPC_PORT=<qDrant client grpc port>
-```
-
-Unzip the *logs.zip* directory:
-```bash
 unzip logs.zip
 ```
 
-This project uses [Docker](https://www.docker.com/) to run the vector store [Qdrant](https://qdrant.tech/).
+Crie um `.env` na raiz (preencha só o que for usar):
 
-Ensure Docker is installed and running on your system.
-
-First, download the latest Qdrant image from Dockerhub:
-```bash
-docker pull qdrant/qdrant
+```env
+GROQ_API_KEY=<chave Groq>          # modelos via Groq
+HF_TOKEN=<token, começa com hf_>   # modelos locais (Llama exige aceite da licença no Hugging Face)
+OPENAI_API_KEY=<chave, sk-...>     # modelos OpenAI
+QDRANT_URL=                        # vazio = Qdrant em disco em ./qdrant_data, sem servidor
+QDRANT_GRPC_PORT=
 ```
 
-Then, run the service:
-```bash
-docker run -p 6333:6333 -p 6334:6334 \
-    -v "$(pwd)/qdrant_storage:/qdrant/storage:z" \
-    qdrant/qdrant
-```
+## Uso
 
-## LLMs Requirements
-
-Please note that this software leverages open-source LLMs reported in the table:
-
-| Model | HuggingFace Link |
-|-----------|-----------|
-| meta-llama/Meta-Llama-3.1-8B-Instruct | [HF link](https://huggingface.co/meta-llama/Meta-Llama-3.1-8B-Instruct) |
-| meta-llama/Llama-3.2-1B-Instruct | [HF Link](https://huggingface.co/meta-llama/Llama-3.2-1B-Instruct)|
-| meta-llama/Llama-3.2-3B-Instruct | [HF link](https://huggingface.co/meta-llama/Llama-3.2-3B-Instruct) |
-| mistralai/Mistral-7B-Instruct-v0.2 | [HF link](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.2) |
-| mistralai/Mistral-7B-Instruct-v0.3 | [HF link](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.3) |
-| Qwen/Qwen2.5-7B-Instruct | [HF link](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct) |
-| microsoft/phi-4 | [HF link](https://huggingface.co/microsoft/phi-4) |
-| gpt-4o-mini | [OpenAI link](https://platform.openai.com/docs/models) |
-| deepseek-ai/DeepSeek-R1-Distill-Qwen-7B | [HF link](https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Qwen-7B) |
-| deepseek-ai/DeepSeek-R1-Distill-Llama-8B | [HF link](https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Llama-8B) |
-
-Request in advance the permission to use each Llama model for your HuggingFace account.
-Retrive your OpenAI API key to use the supported GPT model.
-
-Please note that each of the selected models have specific requirements in terms of GPU availability.
-It is recommended to have access to a GPU-enabled environment meeting at least the minimum requirements for these models to run the software effectively.
-
-## Usage
-
-The framework provides two modes of operation:
-
-### Live Prompting Mode
-
-Run the framework for interactive next activity prediction:
-```bash
-cd src
-python3 main.py
-```
-
-The interactions will be stored in a `.txt` file in the [outputs](tests/outputs) folder.
-
-### Evaluation Mode
-
-Run the framework for batch evaluation using test sets:
-```bash
-cd src
-python3 eval.py
-```
-
-This will evaluate the model's performance on predefined test sets and generate validation results.
-
-### Earlyness Analysis
-
-The evaluation system includes **earlyness analysis** to evaluate the model's early prediction capability across different prefix lengths. This feature provides insights into temporal aspects of next activity prediction.
-
-#### Key Features
-- **Tracks prefix lengths** for each prediction automatically
-- **Groups results by configurable prefix length buckets** (earlyness buckets)
-- **Calculates metrics separately for each bucket** (accuracy, precision, recall, F1-score)
-- **Provides insights into early vs. late prediction performance**
-
-#### How It Works
-The system automatically calculates the number of activities in each prefix and categorizes them into buckets:
-
-**Default buckets (boundaries: 5,10,20,30):**
-- Very Early (1-5): Short prefixes, early in the process
-- Bucket 2 (6-10): Early-medium prefixes  
-- Bucket 3 (11-20): Medium prefixes
-- Bucket 4 (21-30): Late prefixes
-- Very Late (31+): Very long prefixes
-
-#### Example Output
-```
-============================================================
-EARLYNESS ANALYSIS SUMMARY
-============================================================
-Overall Performance:
-  Total Samples: 300
-  Accuracy: 0.7533
-  Precision (macro): 0.7421
-  Recall (macro): 0.7398
-  F1-score (macro): 0.7384
-
-Performance by Earlyness Buckets:
-
-  Very Early (1-5):
-    Samples: 30 (10.0%)
-    Accuracy: 0.8427
-    Precision: 0.8234
-    F1-score: 0.8195
-
-  Bucket 2 (6-10):
-    Samples: 50 (16.7%)
-    Accuracy: 0.7589
-    Precision: 0.7445
-    F1-score: 0.7421
-============================================================
-```
-
-### Configuration Parameters
-
-The default parameters are:
-- Embedding model: `'sentence-transformers/all-MiniLM-L12-v2'`;
-- Vector space dimension: `384`;
-- LLM: `'gpt-4.1'`;
-- Maximum input length (provided context window): `128000`;
-- Number of documents in the context: `3`;
-- Event Log: `'sepsis.xes'`;
-- Base number of events: `1`;
-- Gap number of events: `3`;
-- Number of generated tokens: `1280`;
-- Batch size for the vectors: `32`;
-- Rebuild the vector index and the test set: `True`;
-- Support for Retrieval-Augmented Generation: `True`;
-- Earlyness bucket boundaries: `'5,10,20,30'` (creates buckets: 1-5, 6-10, 11-20, 21-30, 31+).
-
-To customize these settings, modify the corresponding arguments when executing `main.py` or `eval.py`:
-- Use `--embed_model_id` to specify a different embedding model (from HuggingFace).
-- Adjust `--vector_dimension` to change the dimension of the vectors to store in the vector store.
-- Use `--llm_id` to specify a different LLM (e.g., among the ones reported in the _LLMs Requirements_ section).
-- Adjust `--num_documents_in_context` to change the number of documents to retrieve from the vector store and consider in the context.
-- Use `--log` to specify a different event log to use for the next activity prediction (e.g., among the ones in the `logs` folder).
-- Adjust `--prefix_base` to change the base number of events in a prefix trace.
-- Adjust `--prefix_gap` to change the gap number of events in a prefix trace.
-- Adjust `--max_new_tokens` to change the number of generated tokens.
-- Adjust `--batch_size` to change the batch size of the vectors.
-- Adjust `--rebuild_db_and_tests` to rebuild the vector index and test set (i.e., `True` or `False`, necessary to change event log under analysis).
-- Set `--rag` to support or avoid retrieval-augmented generation (i.e., `True` or `False`).
-- Use `--earlyness_buckets` to customize earlyness analysis buckets (e.g., `"3,7,15,25"` creates buckets: 1-3, 4-7, 8-15, 16-25, 26+).
-- Adjust `--max_new_tokens` to change the number of generated tokens.
-- Adjust `--batch_size` to change the batch size of the vectors.
-- Adjust `--rebuild_db_and_tests` to rebuild the vector index and test set (i.e., `True` or `False`, necessary to change event log under analysis).
-- Set `--rag` to support or avoid retrieval-augmented generation (i.e., `True` or `False`).
-
-For evaluation mode, use `--evaluation_modality` to specify the evaluation type (e.g., `'evaluation-concept_names'` or `'evaluation-attributes'`).
-
-#### Earlyness Analysis Examples
+Os comandos rodam **da raiz do repositório**. A primeira execução de uma série usa `--rebuild_db_and_tests True` (monta a base de conhecimento e o conjunto de teste); as seguintes usam `False`, para comparar todas as estratégias nos mesmos prefixos.
 
 ```bash
-# Use default earlyness buckets for standard analysis
-python3 eval.py --log sepsis.xes
+COMMON="--log sepsis.xes --evaluation_modality evaluation-attributes --num_documents_in_context 3"
+LLMS=openai/gpt-oss-120b,openai/gpt-oss-20b,qwen/qwen3.8-27b
 
-# Use custom buckets for more granular early prediction analysis
-python3 eval.py --log sepsis.xes --earlyness_buckets "3,7,15,25"
+# Linha de base: 1 LLM com os top-3
+python3 src/eval.py $COMMON --rebuild_db_and_tests True --strategy single --llm_id openai/gpt-oss-20b
 
-# Focus on very early prediction capability
-python3 eval.py --log hospital_billing.xes --earlyness_buckets "2,4,6,8"
+# kNN (sem LLM)
+python3 src/eval.py $COMMON --rebuild_db_and_tests False --strategy knn --knn_k 10
+
+# Comitês
+python3 src/eval.py $COMMON --rebuild_db_and_tests False --strategy ensemble --ensemble_mode shared    --ensemble_llms $LLMS
+python3 src/eval.py $COMMON --rebuild_db_and_tests False --strategy ensemble --ensemble_mode partition --ensemble_llms $LLMS
+python3 src/eval.py $COMMON --rebuild_db_and_tests False --strategy ensemble --ensemble_mode bagging   --ensemble_llms $LLMS --bag_pool_size 9
 ```
 
-A comprehensive list of commands can be found in `src/cmd4tests.sh`.
+A sequência completa, com as variações do *bagging*, está em [`src/cmd4ensemble.sh`](src/cmd4ensemble.sh).
 
-## Experiments
+### Parâmetros do comitê
 
-### No RAG Experiments
+| Flag | Default | Descrição |
+|---|---|---|
+| `--strategy` | `single` | `single` (linha de base), `knn` ou `ensemble` |
+| `--ensemble_llms` | — | LLMs do comitê, separados por vírgula (repetir um id gera um comitê homogêneo) |
+| `--ensemble_mode` | `partition` | `shared`, `partition` ou `bagging` |
+| `--num_documents_in_context` | `3` | No *bagging*: tamanho da *bag* (*n*) entregue a cada LLM |
+| `--bag_pool_size` | *n* × nº de LLMs | Tamanho do *pool* recuperado (*k*) |
+| `--bag_replacement` | `True` | `True` = com reposição (*bootstrap*); `False` = sem reposição |
+| `--bag_seed` | `10` | Semente do sorteio das *bags* |
+| `--knn_k` | `10` | [kNN] vizinhos recuperados |
+| `--knn_weighting` | `count` | [kNN] `count` (1 voto por vizinho) ou `score` (voto ponderado pela similaridade) |
 
-To reprodure the experiments for the evaluation _without RAG_, for example:
+Os parâmetros do arcabouço original (`--llm_id`, `--embed_model_id`, `--prefix_base`, `--prefix_gap`, `--rag`, `--earlyness_buckets` etc.) continuam disponíveis; ver `python3 src/eval.py --help`.
+
+### Execução via API e retomada
+
+Para rodar sem GPU local, o pipeline suporta a API da **Groq**. No plano gratuito os limites são por modelo, então um comitê de modelos diferentes aproveita uma cota para cada membro. Parâmetros úteis: `--requests_per_minute`, `--max_retries` e `--reasoning_effort`.
+
+Cada prefixo avaliado é gravado em `tests/checkpoints/`. Se a cota da API acabar, a execução termina com código `3`; rodar o mesmo comando depois retoma de onde parou (`--resume True`, padrão). Modelos locais em 4 bits podem ser executados no Kaggle (GPU T4) sem esses parâmetros.
+
+### Resultados
+
+Cada execução grava em `tests/validation/` um relatório com a configuração completa, as métricas gerais e por faixa de *earlyness*, as métricas do comitê e todas as predições individuais.
+
+## Testes
+
 ```bash
-cd src
-python3 eval.py --log bpic20_international_declarations.xes --evaluation_modality evaluation-attributes --rebuild_db_and_tests True --llm_id Qwen/Qwen2.5-7B-Instruct --max_new_tokens 2048 --rag False
+pip install pytest
+pytest                # suíte rápida: sem GPU, sem API, sem servidor Qdrant
+pytest -m slow        # com modelo de embedding real
 ```
 
-The results will be stored in a `.txt` file reporting all the information for the run and the corresponding results in the [validation](tests/validation) folder.
+## Créditos e licença
 
-### Real-world Event Logs Experiments
-
-To reprodure the experiments for the evaluation on the _real-world_ event logs, for example:
-```bash
-cd src
-python3 eval.py --log sepsis.xes --evaluation_modality evaluation-attributes --rebuild_db_and_tests True --llm_id microsoft/phi-4 --max_new_tokens 2048
-```
-
-To analyze early prediction capability with custom earlyness buckets:
-```bash
-cd src
-python3 eval.py --log sepsis.xes --evaluation_modality evaluation-attributes --rebuild_db_and_tests True --llm_id microsoft/phi-4 --max_new_tokens 2048 --earlyness_buckets "2,5,10,15"
-```
-
-The results will be stored in a `.txt` file reporting all the information for the run and the corresponding results in the [validation](tests/validation) folder.
-
-### Synthetic Event Logs Experiments
-
-To reprodure the experiments for the evaluation on the _synthetic_ event logs, for example:
-```bash
-cd src
-python3 eval.py --log udonya.xes --evaluation_modality evaluation-attributes --rebuild_db_and_tests True --llm_id deepseek-ai/DeepSeek-R1-Distill-Llama-8B --max_new_tokens 32768
-```
-
-The results will be stored in a `.txt` file reporting all the information for the run and the corresponding results in the [validation](tests/validation) folder.
-
-## Output and Results
-
-### Validation Results
-All evaluation results are automatically saved to timestamped files in the `tests/validation/` directory. Each result file includes:
-
-- **Run Configuration**: All parameters used for the evaluation
-- **Overall Metrics**: Global accuracy, precision, recall, and F1-score
-- **Earlyness Analysis**: Detailed breakdown of performance across prefix length buckets
-- **Individual Predictions**: Complete record of each prediction with prefix length and bucket assignment
-
-### Earlyness Analysis Benefits
-The integrated earlyness analysis provides valuable insights for:
-- **Process Optimization**: Identify optimal intervention points in business processes
-- **Model Selection**: Compare models based on early prediction capabilities
-- **Threshold Setting**: Determine minimum prefix lengths for reliable predictions
-- **Research Insights**: Understand temporal dynamics in process prediction tasks
-
-## License
-Distributed under the GNU GPL License. See [LICENSE](LICENSE) for more information.
-
-## Citation
-
-If you use this repository in your research, please cite:
+Trabalho derivado de [angelo-casciani/rag_next_activity](https://github.com/angelo-casciani/rag_next_activity) (Sapienza University of Rome), distribuído sob a mesma licença **GNU GPL** ([LICENSE](LICENSE)). O pipeline RAG base, os *logs* de eventos e a figura de arquitetura vêm do trabalho original.
 
 ```bibtex
 @article{CASCIANI2026102642,
-title = {Enhancing next activity prediction in process mining with Retrieval-Augmented Generation},
-journal = {Information Systems},
-volume = {137},
-pages = {102642},
-year = {2026},
-issn = {0306-4379},
-doi = {https://doi.org/10.1016/j.is.2025.102642},
-url = {https://www.sciencedirect.com/science/article/pii/S0306437925001280},
-author = {Angelo Casciani and Mario Luca Bernardi and Marta Cimitile and Andrea Marrella},
-keywords = {Predictive Process Monitoring, Next activity prediction, Large Language Model, RetrieVal-Augmented Generation},
-abstract = {Next activity prediction is one of the main tasks of Predictive Process Monitoring (PPM), enabling organizations to forecast the execution of business processes and respond accordingly. Deep learning models are effective at predictions, but with the price of intensive training and feature engineering, rendering them less generalizable across domains. Large Language Models (LLMs) have been recently suggested as an alternative, but their capabilities in Process Mining tasks are still to be extensively investigated. This work introduces a framework leveraging LLMs and Retrieval-Augmented Generation to enhance their capabilities for predicting next activities. By leveraging sequential information and data attributes from past execution traces, our framework enables LLMs to make more accurate predictions without additional training. We evaluate the approach on a wide range of event logs and compare it with state-of-the-art techniques. Findings show that our framework achieves competitive performance while being more adaptable across domains. Moreover, we assess early prediction capabilities, validate the significance of observed differences through statistical testing, and explore the impact of fine-tuning. Despite these advantages, we also report the framework’s limitations, mainly related to interleaving activity sensitivity and concept drifts. Our findings highlight the potential of retrieval-augmented LLMs in PPM while identifying the need for future research into handling evolving process behaviors and the development of standard benchmarks.}
+  title   = {Enhancing next activity prediction in process mining with Retrieval-Augmented Generation},
+  author  = {Angelo Casciani and Mario Luca Bernardi and Marta Cimitile and Andrea Marrella},
+  journal = {Information Systems},
+  volume  = {137},
+  pages   = {102642},
+  year    = {2026},
+  doi     = {10.1016/j.is.2025.102642},
+  url     = {https://www.sciencedirect.com/science/article/pii/S0306437925001280}
 }
 ```
